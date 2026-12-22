@@ -840,13 +840,24 @@
       choice: DATA.choice,
       fill: DATA.fill
     };
+    function questionStemKey(text) {
+      return String(text || '')
+        .replace(/\{\{BLANK\}\}/g, '')
+        .replace(/\s+/g, '')
+        .replace(/[（）()【】\[\]，。；：、,.;:!?！？]/g, '');
+    }
     const ALL = {};
     const CATEGORY_IDS = { judge: [], choice: [], fill: [] };
     for (const type of Object.keys(QUIZ)) {
+      const seenStems = new Set();
       for (const q of QUIZ[type]) {
         q.type = type;
+        q._stemKey = questionStemKey(q.q);
         ALL[q.id] = q;
-        CATEGORY_IDS[type].push(q.id);
+        if (!seenStems.has(q._stemKey)) {
+          seenStems.add(q._stemKey);
+          CATEGORY_IDS[type].push(q.id);
+        }
       }
     }
 
@@ -925,7 +936,7 @@
           const category = key;
           const isWrong = category === 'wrong';
           let order = Array.isArray(s.order)
-            ? s.order.filter(id => ALL[id] && (isWrong || ALL[id].type === category))
+            ? s.order.filter(id => isWrong ? ALL[id] : CATEGORY_IDS[category].includes(id))
             : [];
           order = [...new Set(order)];
           let base;
@@ -1155,16 +1166,16 @@
       document.querySelectorAll('.nav-item').forEach(el => {
         el.classList.toggle('active', el.dataset.tab === state.activeTab);
       });
-      document.getElementById('count-judge').textContent = QUIZ.judge.length;
-      document.getElementById('count-choice').textContent = QUIZ.choice.length;
-      document.getElementById('count-fill').textContent = QUIZ.fill.length;
+      document.getElementById('count-judge').textContent = CATEGORY_IDS.judge.length;
+      document.getElementById('count-choice').textContent = CATEGORY_IDS.choice.length;
+      document.getElementById('count-fill').textContent = CATEGORY_IDS.fill.length;
       const wrongCount = Object.keys(state.wrongBook).length;
       const wrongEl = document.getElementById('count-wrong');
       wrongEl.textContent = wrongCount;
       wrongEl.classList.toggle('hidden', wrongCount === 0);
       wrongEl.classList.toggle('danger', wrongCount > 0);
       document.getElementById('shuffle-toggle').checked = state.shuffle;
-      document.getElementById('total-count').textContent = QUIZ.judge.length + QUIZ.choice.length + QUIZ.fill.length;
+      document.getElementById('total-count').textContent = CATEGORY_IDS.judge.length + CATEGORY_IDS.choice.length + CATEGORY_IDS.fill.length;
     }
 
     function renderTopbar() {
