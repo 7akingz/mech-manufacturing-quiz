@@ -815,6 +815,7 @@
     const TYPE_LABEL = { judge: '判断题', choice: '选择题', fill: '填空题' };
     const LS_WRONG = 'mech-quiz-wrongbook-v2';
     const LS_SHUFFLE = 'mech-quiz-shuffle-v1';
+    const LS_SESSIONS = 'mech-quiz-sessions-v1';
     const FILL_SYNONYMS = {
       '同素异构转变': ['同素异晶转变'],
       '定向凝固': ['顺序凝固'],
@@ -858,6 +859,7 @@
       toastTimer: null
     };
     const supportsSmoothScroll = !!(document.documentElement && 'scrollBehavior' in document.documentElement.style);
+    let sessionSaveTimer = null;
 
     function safeGet(key) {
       try { return localStorage.getItem(key); } catch (e) { return null; }
@@ -886,6 +888,107 @@
     }
     function saveShuffle() {
       safeSet(LS_SHUFFLE, state.shuffle ? '1' : '0');
+    }
+    function saveSessions() {
+      try {
+        const sessions = {};
+        for (const [key, session] of Object.entries(state.sessions)) {
+          if (!session) continue;
+          sessions[key] = {
+            category: session.category,
+            base: session.base,
+            order: session.order,
+            optionOrders: session.optionOrders,
+            records: session.records,
+            index: session.index
+          };
+        }
+        safeSet(LS_SESSIONS, JSON.stringify({
+          activeTab: state.activeTab,
+          wrongPracticing: state.wrongPracticing,
+          sessions
+        }));
+      } catch (e) { /* 本地存储不可用时静默降级 */ }
+    }
+    function saveSessionsSoon() {
+      clearTimeout(sessionSaveTimer);
+      sessionSaveTimer = setTimeout(saveSessions, 250);
+    }
+    function loadSessions() {
+      try {
+        const saved = JSON.parse(safeGet(LS_SESSIONS) || 'null');
+        if (!saved || typeof saved !== 'object' || !saved.sessions || typeof saved.sessions !== 'object') return;
+        const restored = {};
+        for (const key of ['judge', 'choice', 'fill', 'wrong']) {
+          const s = saved.sessions[key];
+          if (!s || typeof s !== 'object') continue;
+          const category = key;
+          const isWrong = category === 'wrong';
+          let order = Array.isArray(s.order)
+            ? s.order.filter(id => ALL[id] && (isWrong || ALL[id].type === category))
+            : [];
+          order = [...new Set(order)];
+          let base;
+          if (isWrong) {
+            base = Array.isArray(s.base) ? [...new Set(s.base.filter(id => ALL[id]))] : order.slice();
+            for (const id of order) if (!base.includes(id)) base.push(id);
+          } else {
+            base = CATEGORY_IDS[category].slice();
+            for (const id of base) if (!order.includes(id)) order.push(id);
+          }
+          if (!order.length) continue;
+          const optionOrders = {};
+          for (const qid of order) {
+            const q = ALL[qid];
+            if (q.type !== 'choice') continue;
+            const savedOrder = s.optionOrders && Array.isArray(s.optionOrders[qid]) ? s.optionOrders[qid] : null;
+            if (savedOrder && savedOrder.length === q.options.length &&
+                savedOrder.every(n => Number.isInteger(n) && n >= 0 && n < q.options.length)) {
+              optionOrders[qid] = savedOrder.slice();
+            } else {
+              optionOrders[qid] = q.options.map((_, i) => i);
+            }
+          }
+          const records = {};
+          if (s.records && typeof s.records === 'object') {
+            for (const qid of order) {
+              const rec = s.records[qid];
+              if (!rec || typeof rec !== 'object') continue;
+              const q = ALL[qid];
+              const clean = { revealed: !!rec.revealed, correct: !!rec.correct };
+              if (rec.unanswered) clean.unanswered = true;
+              if (rec.removedFromWrong) clean.removedFromWrong = true;
+              if (q.type === 'judge') {
+                if (typeof rec.selected === 'boolean') clean.selected = rec.selected;
+              } else if (q.type === 'choice') {
+                clean.selected = Array.isArray(rec.selected)
+                  ? [...new Set(rec.selected.filter(n => Number.isInteger(n) && n >= 0 && n < q.options.length))]
+                  : [];
+              } else if (q.type === 'fill') {
+                clean.selected = Array.isArray(rec.selected)
+                  ? rec.selected.map(v => String(v == null ? '' : v))
+                  : [];
+              }
+              if (typeof rec.userAnswer === 'string') clean.userAnswer = rec.userAnswer;
+              records[qid] = clean;
+            }
+          }
+          let index = Number.isInteger(s.index) ? s.index : 0;
+          index = Math.max(0, Math.min(index, order.length - 1));
+          restored[key] = { category, base, order, optionOrders, records, index };
+        }
+        if (Object.keys(restored).length) state.sessions = restored;
+        const savedTab = saved.activeTab;
+        if (['judge', 'choice', 'fill', 'wrong'].includes(savedTab)) {
+          if (savedTab === 'wrong' && saved.wrongPracticing && !state.sessions.wrong) {
+            state.activeTab = 'wrong';
+            state.wrongPracticing = false;
+          } else {
+            state.activeTab = savedTab;
+            state.wrongPracticing = savedTab === 'wrong' ? !!saved.wrongPracticing : false;
+          }
+        }
+      } catch (e) { /* 忽略损坏的会话缓存 */ }
     }
 
     function shuffleArray(arr) {
@@ -1232,8 +1335,8 @@
       const feedback = revealed ? renderFeedback(q, rec, session) : '';
       const canCheck = canCheckCurrent();
       const checkBtn = revealed ? '' : `<button class="btn btn-primary" type="button" data-action="check" id="check-btn" ${canCheck ? '' : 'disabled'}>查看答案</button>`;
-      const nextDisabled = revealed && session.index >= total - 1;
-      const nextLabel = nextDisabled ? '已是最后一题' : '下一题 →';
+      const nextDisabled = revealed && !hasUnrevealedAfter(session);
+      const nextLabel = nextDisabled ? '已完成' : '下一题 →';
       const nextTitle = revealed ? '' : ' title="点击后先显示本题答案"';
       const nextClass = revealed ? 'btn btn-primary' : 'btn btn-secondary';
       const progress = Math.round(((session.index + 1) / total) * 100);
@@ -1319,6 +1422,7 @@
       } else {
         content.innerHTML = renderPractice();
       }
+      saveSessions();
     }
 
     function canCheckCurrent() {
@@ -1347,6 +1451,14 @@
       if (q.type === 'choice') return Array.isArray(rec.selected) && rec.selected.length > 0;
       if (q.type === 'fill') {
         return Array.isArray(rec.selected) && rec.selected.some(v => String(v || '').trim() !== '');
+      }
+      return false;
+    }
+
+    function hasUnrevealedAfter(session) {
+      for (let i = session.index + 1; i < session.order.length; i++) {
+        const rec = session.records[session.order[i]];
+        if (!rec || !rec.revealed) return true;
       }
       return false;
     }
@@ -1381,6 +1493,7 @@
         btn.setAttribute('aria-pressed', on ? 'true' : 'false');
       });
       updateCheckButton();
+      saveSessionsSoon();
     }
 
     function handleJudgeClick(el) {
@@ -1399,6 +1512,7 @@
         btn.setAttribute('aria-pressed', on ? 'true' : 'false');
       });
       updateCheckButton();
+      saveSessionsSoon();
     }
 
     function scrollFeedbackIntoView() {
@@ -1484,11 +1598,16 @@
           return;
         }
       }
-      if (session.index < session.order.length - 1) {
-        session.index++;
-        render();
-        scrollTop();
+      for (let i = session.index + 1; i < session.order.length; i++) {
+        const nextRec = session.records[session.order[i]];
+        if (!nextRec || !nextRec.revealed) {
+          session.index = i;
+          render();
+          scrollTop();
+          return;
+        }
       }
+      toast('后面没有未做过的题目了');
     }
     function goPrev() {
       const session = getActiveSession();
@@ -1651,6 +1770,7 @@
       if (!Array.isArray(rec.selected)) rec.selected = [];
       rec.selected[idx] = input.value;
       updateCheckButton();
+      saveSessionsSoon();
     });
 
     document.addEventListener('keydown', e => {
@@ -1678,7 +1798,15 @@
     });
 
     loadLocalState();
+    loadSessions();
     render();
+    if (window.addEventListener) {
+      window.addEventListener('pagehide', saveSessions);
+      window.addEventListener('beforeunload', saveSessions);
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') saveSessions();
+    });
   </script>
 </body>
 </html>
